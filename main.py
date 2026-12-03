@@ -1,4 +1,6 @@
+import asyncio
 import os
+from aiohttp import web
 import discord
 from discord import app_commands
 
@@ -6,9 +8,52 @@ intents = discord.Intents.default()
 client = discord.Client(intents=intents)
 tree = app_commands.CommandTree(client)
 
+web_server_started = False
+
+
+async def health_check(request):
+    return web.Response(text="Domi is alive and online.")
+
+
+async def start_keep_alive_server():
+    app = web.Application()
+    app.router.add_get("/", health_check)
+    app.router.add_get("/health", health_check)
+
+    runner = web.AppRunner(app)
+    await runner.setup()
+    port = int(os.environ.get("PORT", 10000))
+    site = web.TCPSite(runner, "0.0.0.0", port)
+    await site.start()
+    print(f"Keep-alive web server started on port {port}")
+
+
+async def keep_awake_loop():
+    await client.wait_until_ready()
+    target_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+
+    if not target_url:
+        return
+
+    ping_url = target_url.rstrip("/") + "/health"
+
+    while not client.is_closed():
+        await asyncio.sleep(240)
+        try:
+            async with client.http._HTTPClient__session.get(ping_url, timeout=15) as resp:
+                print(f"Self-ping response: {resp.status}")
+        except Exception as e:
+            print(f"Self-ping error: {e}")
+
 
 @client.event
 async def on_ready():
+    global web_server_started
+    if not web_server_started:
+        await start_keep_alive_server()
+        client.loop.create_task(keep_awake_loop())
+        web_server_started = True
+
     await tree.sync()
     print(f"Domi is online as {client.user}")
 
@@ -55,3 +100,4 @@ async def calendar(interaction: discord.Interaction, date: str, event_name: str,
 
 
 client.run(os.environ["DISCORD_TOKEN"])
+
