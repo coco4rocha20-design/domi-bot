@@ -85,7 +85,7 @@ class SlotSelect(discord.ui.Select):
             discord.SelectOption(
                 label=f"{label} {i}",
                 value=str(i - 1),
-                description=f"Claim or toggle {label} {i}",
+                description=f"Claim {label} {i}",
             )
             for i in range(start_idx + 1, end_idx + 1)
         ]
@@ -121,22 +121,37 @@ class SlotSelect(discord.ui.Select):
         user_id = interaction.user.id
         current_owner = slots[slot_index]
 
-        if current_owner is None:
-            slots[slot_index] = user_id
-            msg = f"✅ You claimed **{label} {slot_index + 1}**!"
-        elif current_owner == user_id:
-            slots[slot_index] = None
-            msg = f"↩️ You released **{label} {slot_index + 1}**."
-        else:
+        # Check if this user already owns a slot on this board
+        existing_slot_index = next((i for i, uid in enumerate(slots) if uid == user_id), None)
+
+        if existing_slot_index is not None:
+            if existing_slot_index == slot_index:
+                await interaction.response.send_message(
+                    f"🔒 **{label} {slot_index + 1}** is already locked to you! You cannot release a claimed slot.",
+                    ephemeral=True,
+                )
+            else:
+                await interaction.response.send_message(
+                    f"❌ You already claimed **{label} {existing_slot_index + 1}**. One person can only claim **1 slot**!",
+                    ephemeral=True,
+                )
+            return
+
+        if current_owner is not None:
             await interaction.response.send_message(
                 f"❌ **{label} {slot_index + 1}** is already taken by <@{current_owner}>.",
                 ephemeral=True,
             )
             return
 
+        # Claim the slot permanently (no release)
+        slots[slot_index] = user_id
         new_embed = build_reserve_embed(data)
         await interaction.response.edit_message(embed=new_embed, view=self.view)
-        await interaction.followup.send(msg, ephemeral=True)
+        await interaction.followup.send(
+            f"✅ You claimed **{label} {slot_index + 1}**! (Locked — cannot be released)",
+            ephemeral=True,
+        )
 
 
 class PageToggleButton(discord.ui.Button):
@@ -256,5 +271,4 @@ if not token:
     raise RuntimeError("DISCORD_TOKEN environment variable is not set.")
 
 client.run(token)
-
-
+                
