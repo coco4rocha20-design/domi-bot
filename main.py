@@ -12,92 +12,249 @@ web_server_started = False
 
 
 async def health_check(request):
-    return web.Response(text="Domi is alive and online.")
+    return web.Response(text="Domi is alive")
 
 
 async def start_keep_alive_server():
+    global web_server_started
+    if web_server_started:
+        return
+    web_server_started = True
+
     app = web.Application()
     app.router.add_get("/", health_check)
     app.router.add_get("/health", health_check)
 
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.environ.get("PORT", 10000))
+    port = int(os.environ.get("PORT", 8080))
     site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
-    print(f"Keep-alive web server started on port {port}")
 
 
 async def keep_awake_loop():
-    await client.wait_until_ready()
-    target_url = os.environ.get("RENDER_EXTERNAL_URL", "").strip()
+    await asyncio.sleep(300)
 
-    if not target_url:
-        return
 
-    ping_url = target_url.rstrip("/") + "/health"
+# -------------------------
+# RESERVE DROPDOWN SYSTEM
+# -------------------------
+# Key: message_id -> dict holding reservation state
+RESERVATIONS: dict[int, dict] = {}
 
-    while not client.is_closed():
-        await asyncio.sleep(240)
-        try:
-            async with client.http._HTTPClient__session.get(ping_url, timeout=15) as resp:
-                print(f"Self-ping response: {resp.status}")
-        except Exception as e:
-            print(f"Self-ping error: {e}")
+
+def build_reserve_embed(data: dict) -> discord.Embed:
+    game = data["game"]
+    label = data["label"]
+    empty_text = data["empty_text"]
+    slots: list[int | None] = data["slots"]
+    note = data.get("note")
+
+    total = len(slots)
+    available_count = sum(1 for u in slots if u is None)
+
+    lines = []
+    for idx, user_id in enumerate(slots, start=1):
+        assignee = empty_text if user_id is None else f"<@{user_id}>"
+        lines.append(f"**{label} {idx}** - {assignee}")
+
+    description = "\n".join(lines)
+    if len(description) > 3900:
+        description = description[:3880] + "\n..."
+
+    embed = discord.Embed(
+        title=f"🎮 {game} — Reservation Board",
+        description=description,
+        color=discord.Color.blurple(),
+    )
+    if note:
+        embed.add_field(name="Info / Time", value=note, inline=False)
+    embed.add_field(name="Available", value=f"{available_count}/{total}", inline=True)
+    return embed
+
+
+class SlotSelect(discord.ui.Select):
+    def __init__(self, message_id: int, page: int, total_slots: int, label: str):
+        self.message_id = message_id
+        self.page = page
+
+        start_idx = page * 25
+        end_idx = min(start_idx + 25, total_slots)
+
+        options = [
+            discord.SelectOption(
+                label=f"{label} {i}",
+                value=str(i - 1),
+                description=f"Claim or toggle {label} {i}",
+            )
+            for i in range(start_idx + 1, end_idx + 1)
+        ]
+
+        placeholder = (
+            f"Select the slot you want to reserve ({start_idx + 1}-{end_idx})..."
+            if total_slots > 25
+            else "Select the slot you want to reserve..."
+        )
+
+        super().__init__(
+            custom_id=f"reserve_select:{message_id}:p{page}",
+            placeholder=placeholder,
+            min_values=1,
+            max_values=1,
+            options=options,
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        msg_id = interaction.message.id if interaction.message else self.message_id
+        data = RESERVATIONS.get(msg_id)
+
+        if not data:
+            await interaction.response.send_message(
+                "⚠️ This reservation board state is no longer in memory (e.g. after a restart). Please run `/reserve` again or keep the bot running.",
+                ephemeral=True,
+            )
+            return
+
+        slot_index = int(self.values[0])
+        slots: list[int | None] = data["slots"]
+        label: str = data["label"]
+        user_id = interaction.user.id
+        current_owner = slots[slot_index]
+
+        if current_owner is None:
+            slots[slot_index] = user_id
+            msg = f"✅ You claimed **{label} {slot_index + 1}**!"
+        elif current_owner == user_id:
+            slots[slot_index] = None
+            msg = f"↩️ You released **{label} {slot_index + 1}**."
+        else:
+            await interaction.response.send_message(
+                f"❌ **{label} {slot_index + 1}** is already taken by <@{current_owner}>.",
+                ephemeral=True,
+            )
+            return
+
+        new_embed = build_reserve_embed(data)
+        await interaction.response.edit_message(embed=new_embed, view=self.view)
+        await interaction.followup.send(msg, ephemeral=True)
+
+
+class PageToggleButton(discord.ui.Button):
+    def __init__(self, message_id: int, current_page: int):
+        next_page = 1 if current_page == 0 else 0
+        button_label = "Slots 26–30 ▶" if current_page == 0 else "◀ Slots 1–25"
+        super().__init__(
+            style=discord.ButtonStyle.secondary,
+            label=button_label,
+            custom_id=f"reserve_page:{message_id}:{next_page}",
+        )
+        self.message_id = message_id
+        self.next_page = next_page
+
+    async def callback(self, interaction: discord.Interaction):
+        msg_id = interaction.message.id if interaction.message else self.message_id
+        data = RESERVATIONS.get(msg_id)
+        if not data:
+            await interaction.response.send_message(
+                "⚠️ Board state not found. Create a new `/reserve` board.",
+                ephemeral=True,
+            )
+            return
+
+        new_view = ReserveView(
+            message_id=msg_id,
+            total_slots=len(data["slots"]),
+            label=data["label"],
+            page=self.next_page,
+        )
+        await interaction.response.edit_message(view=new_view)
+
+
+class ReserveView(discord.ui.View):
+    def __init__(self, message_id: int, total_slots: int, label: str, page: int = 0):
+        super().__init__(timeout=None)
+        self.add_item(SlotSelect(message_id=message_id, page=page, total_slots=total_slots, label=label))
+        if total_slots > 25:
+            self.add_item(PageToggleButton(message_id=message_id, current_page=page))
+
+
+# -------------------------
+# SLASH COMMANDS
+# -------------------------
+@tree.command(name="reserve", description="Create an interactive slot reservation board (1-30 slots)")
+@app_commands.describe(
+    game="Game name (e.g. MLBB, NTE)",
+    slots="Number of slots (1 to 30)",
+    label="Slot label prefix (default: Player, or type Model, Role, etc.)",
+    empty_text="Text for vacant slots (default: Nobody)",
+    note="Optional time or match note",
+)
+async def reserve(
+    interaction: discord.Interaction,
+    game: str,
+    slots: app_commands.Range[int, 1, 30],
+    label: str = "Player",
+    empty_text: str = "Nobody",
+    note: str | None = None,
+):
+    clean_label = label.strip()[:30] if label.strip() else "Player"
+    clean_empty = empty_text.strip()[:30] if empty_text.strip() else "Nobody"
+
+    placeholder_data = {
+        "game": game.strip(),
+        "label": clean_label,
+        "empty_text": clean_empty,
+        "slots": [None] * slots,
+        "note": note.strip() if note else None,
+    }
+
+    temp_view = ReserveView(message_id=0, total_slots=slots, label=clean_label, page=0)
+    await interaction.response.send_message(
+        embed=build_reserve_embed(placeholder_data),
+        view=temp_view,
+    )
+    msg = await interaction.original_response()
+
+    RESERVATIONS[msg.id] = placeholder_data
+    final_view = ReserveView(message_id=msg.id, total_slots=slots, label=clean_label, page=0)
+    client.add_view(final_view, message_id=msg.id)
+    await msg.edit(view=final_view)
+
+
+@tree.command(name="event", description="Announce a server event")
+@app_commands.describe(title="Event title", details="Event details")
+async def event(interaction: discord.Interaction, title: str, details: str):
+    embed = discord.Embed(
+        title=f"📢 {title}",
+        description=details,
+        color=discord.Color.gold(),
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+@tree.command(name="calendar", description="Post a game schedule / calendar note")
+@app_commands.describe(schedule="Schedule details")
+async def calendar(interaction: discord.Interaction, schedule: str):
+    embed = discord.Embed(
+        title="🗓️ Game Calendar",
+        description=schedule,
+        color=discord.Color.green(),
+    )
+    await interaction.response.send_message(embed=embed)
 
 
 @client.event
 async def on_ready():
-    global web_server_started
-    if not web_server_started:
-        await start_keep_alive_server()
-        client.loop.create_task(keep_awake_loop())
-        web_server_started = True
-
+    await start_keep_alive_server()
+    asyncio.create_task(keep_awake_loop())
     await tree.sync()
-    print(f"Domi is online as {client.user}")
+    print(f"Logged in as {client.user}")
 
 
-@tree.command(name="reserve", description="DOMINION MM High-Fashion Reservation")
-async def reserve(interaction: discord.Interaction, slot: str, note: str = "None"):
-    embed = discord.Embed(
-        title="DOMINION MM — RESERVATION",
-        description="Cold precision. Sharp silhouette. Slot confirmed.",
-        color=0x111111,
-    )
-    embed.add_field(name="Member", value=interaction.user.mention, inline=True)
-    embed.add_field(name="Slot", value=slot, inline=True)
-    embed.add_field(name="Note", value=note, inline=False)
-    embed.set_footer(text="DOMINION MM • Domi")
-    await interaction.response.send_message(embed=embed)
+token = os.environ.get("DISCORD_TOKEN")
+if not token:
+    raise RuntimeError("DISCORD_TOKEN environment variable is not set.")
 
+client.run(token)
 
-@tree.command(name="event", description="DOMINION MM Runway / Event Card")
-async def event(interaction: discord.Interaction, title: str, schedule: str, theme: str):
-    embed = discord.Embed(
-        title=f"DOMINION MM — {title.upper()}",
-        description="Arrival on time. Presence unmistakable.",
-        color=0xE5E5E5,
-    )
-    embed.add_field(name="Schedule", value=schedule, inline=True)
-    embed.add_field(name="Theme", value=theme, inline=True)
-    embed.set_footer(text="DOMINION MM • Domi")
-    await interaction.response.send_message(embed=embed)
-
-
-@tree.command(name="calendar", description="DOMINION MM Runway / Event Calendar")
-async def calendar(interaction: discord.Interaction, date: str, event_name: str, note: str = "None"):
-    embed = discord.Embed(
-        title="DOMINION MM — CALENDAR",
-        description="Scheduled date. Locked in.",
-        color=0x111111,
-    )
-    embed.add_field(name="Date", value=date, inline=True)
-    embed.add_field(name="Event", value=event_name, inline=True)
-    embed.add_field(name="Note", value=note, inline=False)
-    embed.set_footer(text="DOMINION MM • Domi")
-    await interaction.response.send_message(embed=embed)
-
-
-client.run(os.environ["DISCORD_TOKEN"])
 
