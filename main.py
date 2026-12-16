@@ -293,7 +293,7 @@ async def post_board(
 async def reserve_cmd(
     interaction: discord.Interaction,
     title: str,
-    slots: app_commands.Range[int, 1, 60] = 10,
+    slots: app_commands.Range[int, 1, 60],
     date: Optional[str] = None,
     time: Optional[str] = None,
     notes: Optional[str] = None,
