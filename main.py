@@ -10,42 +10,42 @@ from discord import app_commands
 from discord.ext import commands
 
 DATA_FILE = Path("reservations_data.json")
+MAX_SLOTS = 25
 
 intents = discord.Intents.default()
 intents.message_content = True
 
 
-def load_saved_boards() -> dict:
+def load_boards() -> dict:
     if not DATA_FILE.exists():
         return {}
     try:
-        with DATA_FILE.open("r", encoding="utf-8") as f:
-            raw = json.load(f)
+        raw = json.loads(DATA_FILE.read_text(encoding="utf-8"))
         if not isinstance(raw, dict):
             return {}
-        cleaned = {}
-        for msg_id, info in raw.items():
-            if not isinstance(info, dict):
+        boards = {}
+        for msg_id, item in raw.items():
+            if not isinstance(item, dict):
                 continue
-            users = []
-            seen = set()
-            for u in info.get("users", []):
-                uid = str(u)
-                if uid not in seen:
-                    seen.add(uid)
-                    users.append(uid)
-            cleaned[str(msg_id)] = {
-                "channel_id": int(info["channel_id"]),
-                "kind": str(info.get("kind", "reserve")),
-                "title": str(info.get("title", "Board")),
-                "date": str(info.get("date", "")),
-                "time": str(info.get("time", "")),
-                "notes": str(info.get("notes", "")),
-                "image_url": str(info.get("image_url", "")),
-                "slots": max(1, min(60, int(info.get("slots", 60)))),
-                "users": users,
+            total = max(1, min(MAX_SLOTS, int(item.get("slots", 5))))
+            slots_map: dict[str, Optional[str]] = {str(i): None for i in range(1, total + 1)}
+            saved_slots = item.get("slots_map")
+            if isinstance(saved_slots, dict):
+                for k, v in saved_slots.items():
+                    if str(k) in slots_map and v:
+                        slots_map[str(k)] = str(v)
+            boards[str(msg_id)] = {
+                "channel_id": int(item["channel_id"]),
+                "kind": str(item.get("kind", "reserve")),
+                "title": str(item.get("title", "Game")),
+                "date": str(item.get("date", "")),
+                "time": str(item.get("time", "")),
+                "notes": str(item.get("notes", "")),
+                "image_url": str(item.get("image_url", "")),
+                "slots": total,
+                "slots_map": slots_map,
             }
-        return cleaned
+        return boards
     except Exception:
         return {}
 
@@ -57,58 +57,66 @@ def save_boards(boards: dict) -> None:
     )
 
 
-boards_data: dict = load_saved_boards()
+boards = load_boards()
 
 
-def format_participants(users: list[str], slots: int) -> str:
-    if not users:
-        return f"*(No participants yet — 0/{slots})*"
-    lines = [f"`{idx + 1}.` <@{uid}>" for idx, uid in enumerate(users)]
+def user_slot(slots_map: dict[str, Optional[str]], uid: str) -> Optional[str]:
+    for slot_num, occupant in slots_map.items():
+        if occupant == uid:
+            return slot_num
+    return None
+
+
+def format_slots(slots_map: dict[str, Optional[str]], total: int) -> str:
+    lines = []
+    for i in range(1, total + 1):
+        uid = slots_map.get(str(i))
+        lines.append(f"**Player {i} -** <@{uid}>" if uid else f"**Player {i} - Nobody**")
     return "\n".join(lines)
 
 
-def build_embed(info: dict) -> discord.Embed:
-    kind = info.get("kind", "reserve")
-    title_text = info.get("title", "Untitled")
-    date_text = info.get("date", "").strip()
-    time_text = info.get("time", "").strip()
-    notes_text = info.get("notes", "").strip()
-    image_url = info.get("image_url", "").strip()
-    slots = int(info.get("slots", 60))
-    users = info.get("users", [])
+def build_embed(item: dict) -> discord.Embed:
+    kind = item["kind"]
+    title = item["title"].strip() or "Game"
+    date = item["date"].strip()
+    time = item["time"].strip()
+    notes = item["notes"].strip()
+    image_url = item["image_url"].strip()
+    total = int(item["slots"])
+    slots_map = item["slots_map"]
 
     if kind == "event":
-        header = f"✨ **DOMINION MM — EVENT**\n🎉 **{title_text}**"
-        color = discord.Color.from_rgb(212, 175, 55)
-    elif kind == "calendar":
-        header = f"🗓️ **DOMINION MM — SCHEDULE**\n🕯️ **{title_text}**"
-        color = discord.Color.from_rgb(138, 120, 220)
-    else:
-        header = f"🎟️ **DOMINION MM — RESERVATION**\n🖤 **{title_text}**"
-        color = discord.Color.from_rgb(45, 45, 52)
-
-    embed = discord.Embed(description=header, color=color)
-
-    meta_lines = []
-    if date_text:
-        meta_lines.append(f"📅 **Date:** {date_text}")
-    if time_text:
-        meta_lines.append(f"🕒 **Time:** {time_text}")
-    if kind == "reserve":
-        meta_lines.append(f"👥 **Slots:** {len(users)} / {slots}")
-
-    if meta_lines:
-        embed.add_field(name="Details", value="\n".join(meta_lines), inline=False)
-
-    if notes_text:
-        embed.add_field(name="Notes", value=notes_text, inline=False)
-
-    if kind == "reserve":
-        embed.add_field(
-            name="Participants",
-            value=format_participants(users, slots),
-            inline=False,
+        embed = discord.Embed(
+            title=f"✨ {title} — Event",
+            color=discord.Color.from_rgb(212, 175, 55),
         )
+    elif kind == "calendar":
+        embed = discord.Embed(
+            title=f"🗓️ {title} — Schedule",
+            color=discord.Color.from_rgb(100, 120, 240),
+        )
+    else:
+        embed = discord.Embed(
+            title="🎮 Game — Reservation Board",
+            description=format_slots(slots_map, total),
+            color=discord.Color.from_rgb(88, 101, 242),
+        )
+
+    details = []
+    if date:
+        details.append(f"📅 **Date:** {date}")
+    if time:
+        details.append(f"🕒 **Time:** {time}")
+    if details:
+        embed.add_field(name="Details", value="\n".join(details), inline=False)
+
+    if notes:
+        embed.add_field(name="Notes", value=notes, inline=False)
+
+    if kind == "reserve":
+        taken = sum(1 for i in range(1, total + 1) if slots_map.get(str(i)))
+        available = total - taken
+        embed.add_field(name="Available", value=f"**{available}/{total}**", inline=False)
 
     if image_url:
         embed.set_image(url=image_url)
@@ -117,116 +125,107 @@ def build_embed(info: dict) -> discord.Embed:
     return embed
 
 
-class ReserveView(discord.ui.View):
-    def __init__(self):
+class SlotDropdown(discord.ui.Select):
+    def __init__(self, total: int):
+        options = [
+            discord.SelectOption(
+                label=f"Player {i}",
+                value=str(i),
+                description=f"Reserve Player {i}",
+            )
+            for i in range(1, max(1, min(MAX_SLOTS, total)) + 1)
+        ]
+        super().__init__(
+            placeholder="Select the slot you want to reserve...",
+            min_values=1,
+            max_values=1,
+            options=options,
+            custom_id="dominion_slot_dropdown",
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        msg_id = str(interaction.message.id)
+        item = boards.get(msg_id)
+        if not item or item.get("kind") != "reserve":
+            await interaction.response.send_message(
+                "ဒီ board အချက်အလက်ကို မတွေ့တော့ပါဘူး။", ephemeral=True
+            )
+            return
+
+        chosen = self.values[0]
+        uid = str(interaction.user.id)
+        slots_map: dict[str, Optional[str]] = item["slots_map"]
+        occupant = slots_map.get(chosen)
+        existing_slot = user_slot(slots_map, uid)
+
+        # Already claimed a slot: cannot leave and cannot claim another slot
+        if existing_slot is not None:
+            if occupant == uid:
+                await interaction.response.send_message(
+                    f"**Player {existing_slot}** နေရာကို ယူပြီးသား ဖြစ်တဲ့အတွက် ပြန်ထွက်လို့ မရပါဘူး။",
+                    ephemeral=True,
+                )
+            else:
+                await interaction.response.send_message(
+                    f"**Player {existing_slot}** နေရာကို ယူပြီးသား ဖြစ်တဲ့အတွက် ထပ်လုလို့ မရပါဘူး။",
+                    ephemeral=True,
+                )
+            return
+
+        # Slot is already taken by someone else
+        if occupant is not None:
+            await interaction.response.send_message(
+                f"**Player {chosen}** နေရာကို အခြားသူ ယူထားပြီးသား ဖြစ်ပါတယ်။",
+                ephemeral=True,
+            )
+            return
+
+        # Claim the slot permanently (no leave / no re-claim)
+        slots_map[chosen] = uid
+        save_boards(boards)
+        await interaction.message.edit(embed=build_embed(item), view=self.view)
+        await interaction.response.send_message(
+            f"**Player {chosen}** နေရာ ရရှိပါပြီ။", ephemeral=True
+        )
+
+
+class ReserveBoardView(discord.ui.View):
+    def __init__(self, total: int = MAX_SLOTS):
         super().__init__(timeout=None)
-
-    @discord.ui.button(
-        label="Join",
-        style=discord.ButtonStyle.success,
-        custom_id="dominion_reserve_join",
-    )
-    async def join_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        msg_id = str(interaction.message.id)
-        info = boards_data.get(msg_id)
-        if not info or info.get("kind") != "reserve":
-            await interaction.response.send_message(
-                "ဒီ board အချက်အလက်ကို မတွေ့တော့ပါဘူး။", ephemeral=True
-            )
-            return
-
-        uid = str(interaction.user.id)
-        users = info["users"]
-        slots = int(info["slots"])
-
-        if uid in users:
-            await interaction.response.send_message(
-                "နေရာယူပြီးသား ဖြစ်နေပါတယ် (တစ်ယောက်တစ်နေရာပဲ ရပါတယ်)။",
-                ephemeral=True,
-            )
-            return
-
-        if len(users) >= slots:
-            await interaction.response.send_message(
-                f"နေရာအကုန် ပြည့်သွားပါပြီ ({slots}/{slots})။",
-                ephemeral=True,
-            )
-            return
-
-        users.append(uid)
-        save_boards(boards_data)
-        await interaction.message.edit(embed=build_embed(info), view=self)
-        await interaction.response.send_message(
-            f"နေရာ နံပါတ် **{len(users)}** ရရှိပါပြီ။", ephemeral=True
-        )
-
-    @discord.ui.button(
-        label="Leave",
-        style=discord.ButtonStyle.secondary,
-        custom_id="dominion_reserve_leave",
-    )
-    async def leave_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
-        msg_id = str(interaction.message.id)
-        info = boards_data.get(msg_id)
-        if not info or info.get("kind") != "reserve":
-            await interaction.response.send_message(
-                "ဒီ board အချက်အလက်ကို မတွေ့တော့ပါဘူး။", ephemeral=True
-            )
-            return
-
-        uid = str(interaction.user.id)
-        users = info["users"]
-
-        if uid not in users:
-            await interaction.response.send_message(
-                "စာရင်းထဲမှာ နေရာမယူထားသေးပါဘူး။", ephemeral=True
-            )
-            return
-
-        users.remove(uid)
-        save_boards(boards_data)
-        await interaction.message.edit(embed=build_embed(info), view=self)
-        await interaction.response.send_message(
-            "နေရာမှ ထွက်လိုက်ပါပြီ။", ephemeral=True
-        )
+        self.add_item(SlotDropdown(total))
 
 
-class DomiBot(commands.Bot):
+class DominionBot(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix="!", intents=intents)
 
     async def setup_hook(self):
-        self.add_view(ReserveView())
+        self.add_view(ReserveBoardView(MAX_SLOTS))
         await self.tree.sync()
 
 
-bot = DomiBot()
+bot = DominionBot()
 
 
-async def resolve_image_url(
-    interaction: discord.Interaction,
+def resolve_image(
     image: Optional[discord.Attachment],
     image_url: Optional[str],
-) -> tuple[Optional[str], Optional[str]]:
+) -> tuple[str, Optional[str]]:
     if image is not None:
         if not (image.content_type and image.content_type.startswith("image/")):
-            return None, "ပုံဖိုင် (JPG, PNG, WEBP စသည်) ကိုသာ ရွေးပေးပါ။"
+            return "", "ပုံဖိုင် (JPG, PNG, WEBP စသည်) ကိုသာ ရွေးပေးပါ။"
         return image.url, None
 
     if image_url and image_url.strip():
-        cleaned = image_url.strip()
-        if cleaned.startswith("https://") or cleaned.startswith("http://"):
-            return cleaned, None
-        return None, "ပုံ link သည် `https://` ဖြင့် စရပါမည်။"
+        url = image_url.strip()
+        if url.startswith("https://") or url.startswith("http://"):
+            return url, None
+        return "", "ပုံ link သည် `https://` ဖြင့် စရပါမည်။"
 
     return "", None
 
 
-async def post_board(
+async def create_board(
     interaction: discord.Interaction,
     kind: str,
     title: str,
@@ -235,65 +234,61 @@ async def post_board(
     notes: Optional[str] = None,
     image: Optional[discord.Attachment] = None,
     image_url: Optional[str] = None,
-    slots: int = 60,
+    slots: int = 5,
     channel: Optional[discord.TextChannel] = None,
 ):
-    target_channel = channel or interaction.channel
-    if not isinstance(target_channel, discord.TextChannel):
-        await interaction.response.send_message(
+    await interaction.response.defer(ephemeral=True)
+
+    target = channel or interaction.channel
+    if not isinstance(target, discord.TextChannel):
+        await interaction.followup.send(
             "Text channel တစ်ခုထဲမှာပဲ တင်လို့ရပါမယ်။", ephemeral=True
         )
         return
 
-    resolved_url, err = await resolve_image_url(interaction, image, image_url)
+    resolved_url, err = resolve_image(image, image_url)
     if err:
-        await interaction.response.send_message(err, ephemeral=True)
+        await interaction.followup.send(err, ephemeral=True)
         return
 
-    clamped_slots = max(1, min(60, int(slots)))
-    info = {
-        "channel_id": target_channel.id,
+    total = max(1, min(MAX_SLOTS, int(slots)))
+    item = {
+        "channel_id": target.id,
         "kind": kind,
-        "title": title.strip(),
+        "title": title.strip() or "Game",
         "date": (date or "").strip(),
         "time": (time or "").strip(),
         "notes": (notes or "").strip(),
-        "image_url": resolved_url or "",
-        "slots": clamped_slots,
-        "users": [],
+        "image_url": resolved_url,
+        "slots": total,
+        "slots_map": {str(i): None for i in range(1, total + 1)},
     }
 
-    embed = build_embed(info)
-    view = ReserveView() if kind == "reserve" else None
-
-    if view is not None:
-        sent_msg = await target_channel.send(embed=embed, view=view)
+    embed = build_embed(item)
+    if kind == "reserve":
+        sent = await target.send(embed=embed, view=ReserveBoardView(total))
     else:
-        sent_msg = await target_channel.send(embed=embed)
+        sent = await target.send(embed=embed)
 
-    boards_data[str(sent_msg.id)] = info
-    save_boards(boards_data)
+    boards[str(sent.id)] = item
+    save_boards(boards)
 
-    await interaction.response.send_message(
-        f"{target_channel.mention} ထဲမှာ တင်ပြီးပါပြီ။", ephemeral=True
-    )
+    await interaction.followup.send(f"{target.mention} ထဲမှာ တင်ပြီးပါပြီ။", ephemeral=True)
 
 
-@bot.tree.command(name="reserve", description="Create a game reservation board (1-60 slots)")
+@bot.tree.command(name="reserve", description="Create a Game reservation board (1-25)")
 @app_commands.describe(
-    title="Game or session title",
-    slots="Number of spots (1 to 60)",
+    slots="Number of slots (1 to 25)",
     date="Date (optional)",
     time="Time (optional)",
-    notes="Extra notes (optional)",
-    image="Upload an image directly from your device (optional)",
-    image_url="Or paste an image URL (optional)",
-    channel="Target channel (defaults to current channel)",
+    notes="Notes (optional)",
+    image="Upload image from device (optional)",
+    image_url="Or image URL (optional)",
+    channel="Target channel (optional)",
 )
-async def reserve_cmd(
+async def reserve(
     interaction: discord.Interaction,
-    title: str,
-    slots: app_commands.Range[int, 1, 60],
+    slots: app_commands.Range[int, 1, MAX_SLOTS],
     date: Optional[str] = None,
     time: Optional[str] = None,
     notes: Optional[str] = None,
@@ -301,10 +296,10 @@ async def reserve_cmd(
     image_url: Optional[str] = None,
     channel: Optional[discord.TextChannel] = None,
 ):
-    await post_board(
+    await create_board(
         interaction=interaction,
         kind="reserve",
-        title=title,
+        title="Game",
         date=date,
         time=time,
         notes=notes,
@@ -315,17 +310,17 @@ async def reserve_cmd(
     )
 
 
-@bot.tree.command(name="event", description="Post an event announcement (no slot buttons)")
+@bot.tree.command(name="event", description="Post an event announcement")
 @app_commands.describe(
     title="Event title",
     date="Date (optional)",
     time="Time (optional)",
-    notes="Event details or notes (optional)",
-    image="Upload an image directly from your device (optional)",
-    image_url="Or paste an image URL (optional)",
-    channel="Target channel (defaults to current channel)",
+    notes="Notes (optional)",
+    image="Upload image from device (optional)",
+    image_url="Or image URL (optional)",
+    channel="Target channel (optional)",
 )
-async def event_cmd(
+async def event(
     interaction: discord.Interaction,
     title: str,
     date: Optional[str] = None,
@@ -335,7 +330,7 @@ async def event_cmd(
     image_url: Optional[str] = None,
     channel: Optional[discord.TextChannel] = None,
 ):
-    await post_board(
+    await create_board(
         interaction=interaction,
         kind="event",
         title=title,
@@ -344,22 +339,22 @@ async def event_cmd(
         notes=notes,
         image=image,
         image_url=image_url,
-        slots=60,
+        slots=5,
         channel=channel,
     )
 
 
-@bot.tree.command(name="calendar", description="Post a schedule update (no slot buttons)")
+@bot.tree.command(name="calendar", description="Post a schedule update")
 @app_commands.describe(
-    title="Schedule or game title",
+    title="Schedule title",
     date="Date (optional)",
     time="Time (optional)",
-    notes="Schedule notes (optional)",
-    image="Upload an image directly from your device (optional)",
-    image_url="Or paste an image URL (optional)",
-    channel="Target channel (defaults to current channel)",
+    notes="Notes (optional)",
+    image="Upload image from device (optional)",
+    image_url="Or image URL (optional)",
+    channel="Target channel (optional)",
 )
-async def calendar_cmd(
+async def calendar(
     interaction: discord.Interaction,
     title: str,
     date: Optional[str] = None,
@@ -369,7 +364,7 @@ async def calendar_cmd(
     image_url: Optional[str] = None,
     channel: Optional[discord.TextChannel] = None,
 ):
-    await post_board(
+    await create_board(
         interaction=interaction,
         kind="calendar",
         title=title,
@@ -378,53 +373,50 @@ async def calendar_cmd(
         notes=notes,
         image=image,
         image_url=image_url,
-        slots=60,
+        slots=5,
         channel=channel,
     )
 
 
-@bot.tree.command(name="delete_board", description="Delete a bot board by message ID")
+@bot.tree.command(name="delete_board", description="Delete a board by message ID")
 @app_commands.describe(
-    message_id="The message ID of the board to delete",
-    channel="Channel containing the message (defaults to current channel)",
+    message_id="Message ID of the board",
+    channel="Channel of the board (optional)",
 )
-async def delete_board_cmd(
+async def delete_board(
     interaction: discord.Interaction,
     message_id: str,
     channel: Optional[discord.TextChannel] = None,
 ):
-    msg_id_clean = message_id.strip()
-    if not msg_id_clean.isdigit():
-        await interaction.response.send_message(
-            "Message ID မှန်ကန်စွာ ထည့်ပေးပါ။", ephemeral=True
-        )
+    await interaction.response.defer(ephemeral=True)
+    msg_id = message_id.strip()
+    if not msg_id.isdigit():
+        await interaction.followup.send("Message ID မှန်ကန်စွာ ထည့်ပေးပါ။", ephemeral=True)
         return
 
-    target_channel = channel or interaction.channel
-    deleted_msg = False
-    if isinstance(target_channel, discord.TextChannel):
+    target = channel or interaction.channel
+    deleted = False
+    if isinstance(target, discord.TextChannel):
         try:
-            msg = await target_channel.fetch_message(int(msg_id_clean))
+            msg = await target.fetch_message(int(msg_id))
             await msg.delete()
-            deleted_msg = True
+            deleted = True
         except Exception:
-            deleted_msg = False
+            deleted = False
 
-    removed_data = boards_data.pop(msg_id_clean, None) is not None
-    if removed_data:
-        save_boards(boards_data)
+    removed = boards.pop(msg_id, None) is not None
+    if removed:
+        save_boards(boards)
 
-    if deleted_msg or removed_data:
-        await interaction.response.send_message("Board ကို ဖျက်ပြီးပါပြီ။", ephemeral=True)
+    if deleted or removed:
+        await interaction.followup.send("Board ကို ဖျက်ပြီးပါပြီ။", ephemeral=True)
     else:
-        await interaction.response.send_message(
-            "ဖျက်ရမယ့် message ကို မတွေ့ပါဘူး။", ephemeral=True
-        )
+        await interaction.followup.send("ဖျက်ရမယ့် message ကို မတွေ့ပါဘူး။", ephemeral=True)
 
 
 @bot.command(name="sync")
 @commands.has_permissions(administrator=True)
-async def sync_prefix(ctx: commands.Context):
+async def sync_cmd(ctx: commands.Context):
     bot.tree.copy_global_to(guild=ctx.guild)
     synced = await bot.tree.sync(guild=ctx.guild)
     await ctx.send(f"Synced {len(synced)} slash commands.")
@@ -440,13 +432,12 @@ class KeepAliveHandler(BaseHTTPRequestHandler):
         pass
 
 
-def run_web():
+def start_web():
     port = int(os.environ.get("PORT", 8080))
-    server = HTTPServer(("0.0.0.0", port), KeepAliveHandler)
-    server.serve_forever()
+    HTTPServer(("0.0.0.0", port), KeepAliveHandler).serve_forever()
 
 
-threading.Thread(target=run_web, daemon=True).start()
+threading.Thread(target=start_web, daemon=True).start()
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 if not TOKEN:
