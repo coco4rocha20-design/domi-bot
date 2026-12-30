@@ -21,7 +21,7 @@ def ensure_runtime_packages():
         missing.append("flask")
 
     if missing:
-        print(f"[BOOT] Missing runtime modules detected: {missing}. Installing...")
+        print(f"[BOOT] Missing runtime modules detected: {missing}. Installing...", flush=True)
         subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", *missing])
 
 
@@ -40,8 +40,10 @@ BOT_STATUS = {
     "started_at": int(time.time()),
     "bot_ready": False,
     "bot_user": None,
+    "bot_id": None,
     "last_error": None,
     "restart_count": 0,
+    "commands_synced": False,
 }
 STATUS_LOCK = threading.Lock()
 
@@ -60,8 +62,8 @@ def get_bot_status():
 def home():
     status = get_bot_status()
     return (
-        f"DOMINION MM Bot is running 24/7! "
-        f"ready={status['bot_ready']} user={status['bot_user']} restarts={status['restart_count']}"
+        f"DOMINION MM Bot running | ready={status['bot_ready']} "
+        f"user={status['bot_user']} restarts={status['restart_count']}"
     )
 
 
@@ -78,6 +80,8 @@ intents.message_content = True
 intents.members = True
 
 bot = commands.Bot(command_prefix="!", intents=intents)
+SYNC_LOCK = asyncio.Lock()
+COMMANDS_SYNCED = False
 
 # ==========================================
 # 3. DATA STORAGE (THREAD-SAFE JSON)
@@ -106,7 +110,7 @@ def load_data():
                 with open(DATA_FILE, "r", encoding="utf-8") as f:
                     return normalize_db(json.load(f))
             except Exception as exc:
-                print(f"[DATA] Load error, using default: {exc}")
+                print(f"[DATA] Load error, using default: {exc}", flush=True)
         return {"slots": {}, "events": []}
 
 
@@ -141,7 +145,7 @@ class CloseTicketView(discord.ui.View):
             try:
                 await interaction.channel.delete(reason=f"Closed by {interaction.user}")
             except Exception as exc:
-                print(f"[TICKET] Delete error: {exc}")
+                print(f"[TICKET] Delete error: {exc}", flush=True)
 
 
 class OpenTicketView(discord.ui.View):
@@ -211,18 +215,30 @@ class OpenTicketView(discord.ui.View):
 # ==========================================
 @bot.event
 async def on_ready():
+    global COMMANDS_SYNCED
+
     bot.add_view(OpenTicketView())
     bot.add_view(CloseTicketView())
+
     set_bot_status(
         bot_ready=True,
         bot_user=str(bot.user),
+        bot_id=bot.user.id if bot.user else None,
         last_error=None,
     )
-    try:
-        synced = await bot.tree.sync()
-        print(f"[BOT] Logged in as {bot.user} | Synced {len(synced)} commands.")
-    except Exception as exc:
-        print(f"[BOT] Sync error: {exc}")
+    print(f"[BOT] ONLINE as {bot.user} (ID: {bot.user.id if bot.user else 'unknown'})", flush=True)
+
+    async with SYNC_LOCK:
+        if not COMMANDS_SYNCED:
+            try:
+                synced = await bot.tree.sync()
+                COMMANDS_SYNCED = True
+                set_bot_status(commands_synced=True)
+                print(f"[BOT] Synced {len(synced)} slash commands.", flush=True)
+            except Exception as exc:
+                msg = f"Command sync error: {exc}"
+                print(f"[BOT] {msg}", flush=True)
+                set_bot_status(last_error=msg)
 
 
 # ==========================================
@@ -461,31 +477,36 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 
 
 # ==========================================
-# 9. RUN BOT (WITH AUTO-RETRY) + FLASK PORT
+# 9. RUN BOT (SAFE BACKOFF) + FLASK PORT
 # ==========================================
 def run_discord_bot(token: str):
-    backoff = 5
+    backoff = 15
     restarts = 0
     while True:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
-            print("[BOT] Starting Discord client...")
+            print("[BOT] Starting Discord client...", flush=True)
             set_bot_status(bot_ready=False, last_error=None)
-            bot.run(token)
-            backoff = 5
+            bot.run(token, log_handler=None)
+            backoff = 15
+        except discord.PrivilegedIntentsRequired as exc:
+            msg = f"PrivilegedIntentsRequired: Enable Message Content & Server Members intents. ({exc})"
+            print(f"[BOT] {msg}", flush=True)
+            set_bot_status(bot_ready=False, last_error=msg)
+            time.sleep(120)
         except discord.LoginFailure as exc:
             msg = f"Invalid token (LoginFailure): {exc}"
-            print(f"[BOT] {msg}")
+            print(f"[BOT] {msg}", flush=True)
             set_bot_status(bot_ready=False, last_error=msg)
-            time.sleep(60)
+            time.sleep(120)
         except Exception as exc:
             restarts += 1
             msg = f"Crashed: {exc}"
-            print(f"[BOT] {msg} | retrying in {backoff}s")
+            print(f"[BOT] {msg} | retrying in {backoff}s", flush=True)
             set_bot_status(bot_ready=False, last_error=msg, restart_count=restarts)
             time.sleep(backoff)
-            backoff = min(backoff * 2, 60)
+            backoff = min(backoff * 2, 120)
         finally:
             try:
                 loop.close()
@@ -494,18 +515,14 @@ def run_discord_bot(token: str):
 
 
 if __name__ == "__main__":
-    token = (
-        os.environ.get("TOKEN")
-        or os.environ.get("DISCORD_TOKEN")
-        or ""
-    ).strip()
+    token = (os.environ.get("TOKEN") or os.environ.get("DISCORD_TOKEN") or "").strip()
     if not token:
-        print("[ERROR] Missing TOKEN or DISCORD_TOKEN environment variable.")
+        print("[ERROR] Missing TOKEN or DISCORD_TOKEN environment variable.", flush=True)
         raise SystemExit(1)
 
     bot_thread = threading.Thread(target=run_discord_bot, args=(token,), daemon=True)
     bot_thread.start()
 
     port = int(os.environ.get("PORT", 8080))
-    print(f"[WEB] Binding Flask server on 0.0.0.0:{port}")
+    print(f"[WEB] Binding Flask server on 0.0.0.0:{port}", flush=True)
     app.run(host="0.0.0.0", port=port, use_reloader=False)
