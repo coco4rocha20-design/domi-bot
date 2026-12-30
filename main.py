@@ -1,27 +1,73 @@
 import asyncio
 import json
 import os
+import subprocess
+import sys
 import threading
 import time
+
+
+def ensure_runtime_packages():
+    """Fallback in case Render's runtime environment missed requirements.txt."""
+    missing = []
+    try:
+        import discord  # noqa: F401
+    except ImportError:
+        missing.append("discord.py")
+
+    try:
+        import flask  # noqa: F401
+    except ImportError:
+        missing.append("flask")
+
+    if missing:
+        print(f"[BOOT] Missing runtime modules detected: {missing}. Installing...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "--no-cache-dir", *missing])
+
+
+ensure_runtime_packages()
+
 import discord
 from discord import app_commands
 from discord.ext import commands
-from flask import Flask
+from flask import Flask, jsonify
 
 # ==========================================
 # 1. FLASK SERVER (RENDER WEB SERVICE PORT)
 # ==========================================
 app = Flask(__name__)
+BOT_STATUS = {
+    "started_at": int(time.time()),
+    "bot_ready": False,
+    "bot_user": None,
+    "last_error": None,
+    "restart_count": 0,
+}
+STATUS_LOCK = threading.Lock()
+
+
+def set_bot_status(**kwargs):
+    with STATUS_LOCK:
+        BOT_STATUS.update(kwargs)
+
+
+def get_bot_status():
+    with STATUS_LOCK:
+        return dict(BOT_STATUS)
 
 
 @app.route("/")
 def home():
-    return "DOMINION MM Bot is running 24/7!"
+    status = get_bot_status()
+    return (
+        f"DOMINION MM Bot is running 24/7! "
+        f"ready={status['bot_ready']} user={status['bot_user']} restarts={status['restart_count']}"
+    )
 
 
 @app.route("/health")
 def health():
-    return "OK", 200
+    return jsonify(get_bot_status()), 200
 
 
 # ==========================================
@@ -34,10 +80,23 @@ intents.members = True
 bot = commands.Bot(command_prefix="!", intents=intents)
 
 # ==========================================
-# 3. DATA STORAGE (SLOTS & CALENDAR)
+# 3. DATA STORAGE (THREAD-SAFE JSON)
 # ==========================================
 DATA_FILE = "dominion_data.json"
 DB_LOCK = threading.Lock()
+
+
+def normalize_db(raw):
+    if not isinstance(raw, dict):
+        return {"slots": {}, "events": []}
+    slots = raw.get("slots")
+    events = raw.get("events")
+    if not isinstance(slots, dict):
+        slots = {}
+    if not isinstance(events, list):
+        events = []
+    clean_slots = {str(k): str(v) for k, v in slots.items()}
+    return {"slots": clean_slots, "events": events}
 
 
 def load_data():
@@ -45,21 +104,18 @@ def load_data():
         if os.path.exists(DATA_FILE):
             try:
                 with open(DATA_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if isinstance(data, dict):
-                        data.setdefault("slots", {})
-                        data.setdefault("events", [])
-                        return data
-            except Exception as e:
-                print(f"[DATA] Load error, resetting default: {e}")
+                    return normalize_db(json.load(f))
+            except Exception as exc:
+                print(f"[DATA] Load error, using default: {exc}")
         return {"slots": {}, "events": []}
 
 
 def save_data(data):
     with DB_LOCK:
+        normalized = normalize_db(data)
         tmp_file = f"{DATA_FILE}.tmp"
         with open(tmp_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+            json.dump(normalized, f, ensure_ascii=False, indent=2)
         os.replace(tmp_file, DATA_FILE)
 
 
@@ -84,8 +140,8 @@ class CloseTicketView(discord.ui.View):
         if interaction.channel:
             try:
                 await interaction.channel.delete(reason=f"Closed by {interaction.user}")
-            except Exception as e:
-                print(f"[TICKET] Delete error: {e}")
+            except Exception as exc:
+                print(f"[TICKET] Delete error: {exc}")
 
 
 class OpenTicketView(discord.ui.View):
@@ -101,7 +157,7 @@ class OpenTicketView(discord.ui.View):
     async def open_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
         guild = interaction.guild
         user = interaction.user
-        if guild is None:
+        if guild is None or guild.me is None:
             return
 
         safe_name = "".join(c for c in user.name.lower() if c.isalnum() or c in "-_")
@@ -157,11 +213,16 @@ class OpenTicketView(discord.ui.View):
 async def on_ready():
     bot.add_view(OpenTicketView())
     bot.add_view(CloseTicketView())
+    set_bot_status(
+        bot_ready=True,
+        bot_user=str(bot.user),
+        last_error=None,
+    )
     try:
         synced = await bot.tree.sync()
         print(f"[BOT] Logged in as {bot.user} | Synced {len(synced)} commands.")
-    except Exception as e:
-        print(f"[BOT] Sync error: {e}")
+    except Exception as exc:
+        print(f"[BOT] Sync error: {exc}")
 
 
 # ==========================================
@@ -170,27 +231,28 @@ async def on_ready():
 @bot.tree.command(name="reserve", description="နေရာလုရန် (1-60၊ တစ်ခါလုပြီး ပြန်ထွက်/ပြောင်းလို့မရပါ)")
 @app_commands.describe(slot="ယူလိုသော နံပါတ် (1 - 60)")
 async def reserve(interaction: discord.Interaction, slot: app_commands.Range[int, 1, 60]):
-    slots = db["slots"]
     user_id = str(interaction.user.id)
     slot_key = str(slot)
 
-    for existing_slot, owner_id in slots.items():
-        if owner_id == user_id:
+    with DB_LOCK:
+        slots = db["slots"]
+        for existing_slot, owner_id in slots.items():
+            if owner_id == user_id:
+                await interaction.response.send_message(
+                    f"🔒 {interaction.user.mention} သင်က **Slot #{existing_slot}** ကို လုပြီးသားပါ။ ပြန်ထွက်/ပြောင်းလို့ မရပါ။",
+                    ephemeral=True,
+                )
+                return
+
+        if slot_key in slots:
             await interaction.response.send_message(
-                f"🔒 {interaction.user.mention} သင်က **Slot #{existing_slot}** ကို လုပြီးသားပါ။ ပြန်ထွက်/ပြောင်းလို့ မရပါ။",
+                f"⛔ **Slot #{slot}** ကို <@{slots[slot_key]}> ယူထားပြီးသားပါ။",
                 ephemeral=True,
             )
             return
 
-    if slot_key in slots:
-        await interaction.response.send_message(
-            f"⛔ **Slot #{slot}** ကို <@{slots[slot_key]}> ယူထားပြီးသားပါ။",
-            ephemeral=True,
-        )
-        return
-
-    slots[slot_key] = user_id
-    save_data(db)
+        slots[slot_key] = user_id
+        save_data(db)
 
     embed = discord.Embed(
         title="👑 DOMINION MM • SLOT RESERVED",
@@ -205,15 +267,17 @@ async def reserve(interaction: discord.Interaction, slot: app_commands.Range[int
 
 @bot.tree.command(name="slots", description="လက်ရှိ နေရာလုထားသော စာရင်း (1-60) ကြည့်ရန်")
 async def slots_list(interaction: discord.Interaction):
-    slots = db["slots"]
-    if not slots:
+    with DB_LOCK:
+        slots_copy = dict(db["slots"])
+
+    if not slots_copy:
         await interaction.response.send_message("📋 လက်ရှိ နေရာလုထားသူ မရှိသေးပါ။", ephemeral=True)
         return
 
-    sorted_slots = sorted(slots.items(), key=lambda x: int(x[0]))
+    sorted_slots = sorted(slots_copy.items(), key=lambda x: int(x[0]))
     lines = [f"✦ **#{k}** — <@{v}>" for k, v in sorted_slots]
     embed = discord.Embed(
-        title=f"👑 DOMINION MM • SLOTS ({len(slots)}/60)",
+        title=f"👑 DOMINION MM • SLOTS ({len(slots_copy)}/60)",
         description="\n".join(lines)[:4000],
         color=0xC0C0C0,
     )
@@ -223,8 +287,9 @@ async def slots_list(interaction: discord.Interaction):
 @bot.tree.command(name="reset_slots", description="Slot စာရင်းအားလုံး ပြန်ရှင်းရန် (Admin)")
 @app_commands.checks.has_permissions(administrator=True)
 async def reset_slots(interaction: discord.Interaction):
-    db["slots"] = {}
-    save_data(db)
+    with DB_LOCK:
+        db["slots"] = {}
+        save_data(db)
     await interaction.response.send_message("♻️ Slot စာရင်းအားလုံး ပြန်ရှင်းပြီးပါပြီ။", ephemeral=True)
 
 
@@ -244,19 +309,20 @@ async def create_event(
     title: str,
     date: str,
     description: str,
-    image_file: discord.Attachment = None,
-    image_url: str = None,
+    image_file: discord.Attachment | None = None,
+    image_url: str | None = None,
 ):
     img = image_file.url if image_file else image_url
-
     event_data = {
         "title": title,
         "date": date,
         "description": description,
         "image": img,
     }
-    db["events"].append(event_data)
-    save_data(db)
+
+    with DB_LOCK:
+        db["events"].append(event_data)
+        save_data(db)
 
     embed = discord.Embed(
         title=f"🖤 DOMINION MM • {title}",
@@ -271,13 +337,15 @@ async def create_event(
 
 @bot.tree.command(name="calendar", description="Event Calendar ကြည့်ရန်")
 async def calendar(interaction: discord.Interaction):
-    events = db["events"]
-    if not events:
+    with DB_LOCK:
+        recent_events = list(db["events"][-5:])
+
+    if not recent_events:
         await interaction.response.send_message("🗓 လက်ရှိ Event မရှိသေးပါ။", ephemeral=True)
         return
 
     embeds = []
-    for ev in events[-5:]:
+    for ev in recent_events:
         embed = discord.Embed(
             title=f"🗓 {ev['title']}",
             description=f"**Date:** {ev['date']}\n{ev['description']}",
@@ -293,8 +361,9 @@ async def calendar(interaction: discord.Interaction):
 @bot.tree.command(name="clear_events", description="Calendar Event အားလုံး ရှင်းရန် (Admin)")
 @app_commands.checks.has_permissions(administrator=True)
 async def clear_events(interaction: discord.Interaction):
-    db["events"] = []
-    save_data(db)
+    with DB_LOCK:
+        db["events"] = []
+        save_data(db)
     await interaction.response.send_message("🗑️ Calendar Event အားလုံး ရှင်းပြီးပါပြီ။", ephemeral=True)
 
 
@@ -320,8 +389,8 @@ async def custom_embed(
     interaction: discord.Interaction,
     title: str,
     description: str,
-    image_file: discord.Attachment = None,
-    image_url: str = None,
+    image_file: discord.Attachment | None = None,
+    image_url: str | None = None,
 ):
     embed = discord.Embed(title=f"✦ {title}", description=description, color=0xC0C0C0)
     img = image_file.url if image_file else image_url
@@ -346,7 +415,7 @@ async def announce(
     title: str,
     message: str,
     ping: app_commands.Choice[str],
-    image_file: discord.Attachment = None,
+    image_file: discord.Attachment | None = None,
 ):
     ping_text = ""
     if ping.value == "everyone":
@@ -396,18 +465,25 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 # ==========================================
 def run_discord_bot(token: str):
     backoff = 5
+    restarts = 0
     while True:
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
         try:
             print("[BOT] Starting Discord client...")
+            set_bot_status(bot_ready=False, last_error=None)
             bot.run(token)
             backoff = 5
-        except discord.LoginFailure as e:
-            print(f"[BOT] Invalid token (LoginFailure): {e}")
+        except discord.LoginFailure as exc:
+            msg = f"Invalid token (LoginFailure): {exc}"
+            print(f"[BOT] {msg}")
+            set_bot_status(bot_ready=False, last_error=msg)
             time.sleep(60)
-        except Exception as e:
-            print(f"[BOT] Crashed, retrying in {backoff}s: {e}")
+        except Exception as exc:
+            restarts += 1
+            msg = f"Crashed: {exc}"
+            print(f"[BOT] {msg} | retrying in {backoff}s")
+            set_bot_status(bot_ready=False, last_error=msg, restart_count=restarts)
             time.sleep(backoff)
             backoff = min(backoff * 2, 60)
         finally:
@@ -418,7 +494,11 @@ def run_discord_bot(token: str):
 
 
 if __name__ == "__main__":
-    token = (os.environ.get("TOKEN") or os.environ.get("DISCORD_TOKEN") or "").strip()
+    token = (
+        os.environ.get("TOKEN")
+        or os.environ.get("DISCORD_TOKEN")
+        or ""
+    ).strip()
     if not token:
         print("[ERROR] Missing TOKEN or DISCORD_TOKEN environment variable.")
         raise SystemExit(1)
