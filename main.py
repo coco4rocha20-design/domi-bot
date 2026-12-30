@@ -1,13 +1,15 @@
+import asyncio
 import json
 import os
 import threading
+import time
 import discord
 from discord import app_commands
 from discord.ext import commands
 from flask import Flask
 
 # ==========================================
-# 1. 24/7 KEEP-ALIVE SERVER (FOR RENDER)
+# 1. FLASK SERVER (RENDER WEB SERVICE PORT)
 # ==========================================
 app = Flask(__name__)
 
@@ -17,14 +19,9 @@ def home():
     return "DOMINION MM Bot is running 24/7!"
 
 
-def run_web():
-    port = int(os.environ.get("PORT", 8080))
-    app.run(host="0.0.0.0", port=port)
-
-
-def keep_alive():
-    t = threading.Thread(target=run_web, daemon=True)
-    t.start()
+@app.route("/health")
+def health():
+    return "OK", 200
 
 
 # ==========================================
@@ -40,28 +37,34 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 # 3. DATA STORAGE (SLOTS & CALENDAR)
 # ==========================================
 DATA_FILE = "dominion_data.json"
+DB_LOCK = threading.Lock()
 
 
 def load_data():
-    if os.path.exists(DATA_FILE):
-        try:
-            with open(DATA_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict):
-                    data.setdefault("slots", {})
-                    data.setdefault("events", [])
-                    return data
-        except Exception:
-            pass
-    return {"slots": {}, "events": []}
+    with DB_LOCK:
+        if os.path.exists(DATA_FILE):
+            try:
+                with open(DATA_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                    if isinstance(data, dict):
+                        data.setdefault("slots", {})
+                        data.setdefault("events", [])
+                        return data
+            except Exception as e:
+                print(f"[DATA] Load error, resetting default: {e}")
+        return {"slots": {}, "events": []}
 
 
 def save_data(data):
-    with open(DATA_FILE, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
+    with DB_LOCK:
+        tmp_file = f"{DATA_FILE}.tmp"
+        with open(tmp_file, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_file, DATA_FILE)
 
 
 db = load_data()
+
 
 # ==========================================
 # 4. TICKET SYSTEM VIEWS (PERSISTENT)
@@ -79,7 +82,10 @@ class CloseTicketView(discord.ui.View):
     async def close_ticket(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.send_message("🔒 Closing ticket...", ephemeral=True)
         if interaction.channel:
-            await interaction.channel.delete(reason=f"Closed by {interaction.user}")
+            try:
+                await interaction.channel.delete(reason=f"Closed by {interaction.user}")
+            except Exception as e:
+                print(f"[TICKET] Delete error: {e}")
 
 
 class OpenTicketView(discord.ui.View):
@@ -111,8 +117,16 @@ class OpenTicketView(discord.ui.View):
 
         overwrites = {
             guild.default_role: discord.PermissionOverwrite(read_messages=False),
-            user: discord.PermissionOverwrite(read_messages=True, send_messages=True, attach_files=True),
-            guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True, manage_channels=True),
+            user: discord.PermissionOverwrite(
+                read_messages=True,
+                send_messages=True,
+                attach_files=True,
+            ),
+            guild.me: discord.PermissionOverwrite(
+                read_messages=True,
+                send_messages=True,
+                manage_channels=True,
+            ),
         }
 
         ticket_channel = await guild.create_text_channel(
@@ -145,9 +159,9 @@ async def on_ready():
     bot.add_view(CloseTicketView())
     try:
         synced = await bot.tree.sync()
-        print(f"Logged in as {bot.user} | Synced {len(synced)} commands.")
+        print(f"[BOT] Logged in as {bot.user} | Synced {len(synced)} commands.")
     except Exception as e:
-        print(f"Sync error: {e}")
+        print(f"[BOT] Sync error: {e}")
 
 
 # ==========================================
@@ -378,11 +392,40 @@ async def on_app_command_error(interaction: discord.Interaction, error: app_comm
 
 
 # ==========================================
-# 9. RUN BOT
+# 9. RUN BOT (WITH AUTO-RETRY) + FLASK PORT
 # ==========================================
+def run_discord_bot(token: str):
+    backoff = 5
+    while True:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        try:
+            print("[BOT] Starting Discord client...")
+            bot.run(token)
+            backoff = 5
+        except discord.LoginFailure as e:
+            print(f"[BOT] Invalid token (LoginFailure): {e}")
+            time.sleep(60)
+        except Exception as e:
+            print(f"[BOT] Crashed, retrying in {backoff}s: {e}")
+            time.sleep(backoff)
+            backoff = min(backoff * 2, 60)
+        finally:
+            try:
+                loop.close()
+            except Exception:
+                pass
+
+
 if __name__ == "__main__":
-    keep_alive()
-    token = os.environ.get("TOKEN") or os.environ.get("DISCORD_TOKEN")
+    token = (os.environ.get("TOKEN") or os.environ.get("DISCORD_TOKEN") or "").strip()
     if not token:
-        raise ValueError("Missing TOKEN or DISCORD_TOKEN environment variable.")
-    bot.run(token)
+        print("[ERROR] Missing TOKEN or DISCORD_TOKEN environment variable.")
+        raise SystemExit(1)
+
+    bot_thread = threading.Thread(target=run_discord_bot, args=(token,), daemon=True)
+    bot_thread.start()
+
+    port = int(os.environ.get("PORT", 8080))
+    print(f"[WEB] Binding Flask server on 0.0.0.0:{port}")
+    app.run(host="0.0.0.0", port=port, use_reloader=False)
