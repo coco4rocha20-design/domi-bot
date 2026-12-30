@@ -73,18 +73,7 @@ def health():
 
 
 # ==========================================
-# 2. BOT SETUP & INTENTS
-# ==========================================
-intents = discord.Intents.default()
-intents.message_content = True
-intents.members = True
-
-bot = commands.Bot(command_prefix="!", intents=intents)
-SYNC_LOCK = asyncio.Lock()
-COMMANDS_SYNCED = False
-
-# ==========================================
-# 3. DATA STORAGE (THREAD-SAFE JSON)
+# 2. DATA STORAGE (THREAD-SAFE JSON)
 # ==========================================
 DATA_FILE = "dominion_data.json"
 DB_LOCK = threading.Lock()
@@ -127,7 +116,7 @@ db = load_data()
 
 
 # ==========================================
-# 4. TICKET SYSTEM VIEWS (PERSISTENT)
+# 3. TICKET SYSTEM VIEWS (PERSISTENT)
 # ==========================================
 class CloseTicketView(discord.ui.View):
     def __init__(self):
@@ -211,276 +200,264 @@ class OpenTicketView(discord.ui.View):
 
 
 # ==========================================
-# 5. BOT READY EVENT
+# 4. BOT FACTORY (FRESH INSTANCE PER RUN)
 # ==========================================
-@bot.event
-async def on_ready():
-    global COMMANDS_SYNCED
+def create_bot():
+    intents = discord.Intents.default()
+    intents.message_content = True
+    intents.members = True
 
-    bot.add_view(OpenTicketView())
-    bot.add_view(CloseTicketView())
+    client = commands.Bot(command_prefix="!", intents=intents)
+    sync_lock = asyncio.Lock()
+    synced_flag = {"done": False}
 
-    set_bot_status(
-        bot_ready=True,
-        bot_user=str(bot.user),
-        bot_id=bot.user.id if bot.user else None,
-        last_error=None,
-    )
-    print(f"[BOT] ONLINE as {bot.user} (ID: {bot.user.id if bot.user else 'unknown'})", flush=True)
+    @client.event
+    async def on_ready():
+        client.add_view(OpenTicketView())
+        client.add_view(CloseTicketView())
 
-    async with SYNC_LOCK:
-        if not COMMANDS_SYNCED:
-            try:
-                synced = await bot.tree.sync()
-                COMMANDS_SYNCED = True
-                set_bot_status(commands_synced=True)
-                print(f"[BOT] Synced {len(synced)} slash commands.", flush=True)
-            except Exception as exc:
-                msg = f"Command sync error: {exc}"
-                print(f"[BOT] {msg}", flush=True)
-                set_bot_status(last_error=msg)
+        set_bot_status(
+            bot_ready=True,
+            bot_user=str(client.user),
+            bot_id=client.user.id if client.user else None,
+            last_error=None,
+        )
+        print(f"[BOT] ONLINE as {client.user} (ID: {client.user.id if client.user else 'unknown'})", flush=True)
 
+        async with sync_lock:
+            if not synced_flag["done"]:
+                try:
+                    synced = await client.tree.sync()
+                    synced_flag["done"] = True
+                    set_bot_status(commands_synced=True)
+                    print(f"[BOT] Synced {len(synced)} slash commands.", flush=True)
+                except Exception as exc:
+                    msg = f"Command sync error: {exc}"
+                    print(f"[BOT] {msg}", flush=True)
+                    set_bot_status(last_error=msg)
 
-# ==========================================
-# 6. SLOT RESERVATION (1-60, LOCKED)
-# ==========================================
-@bot.tree.command(name="reserve", description="နေရာလုရန် (1-60၊ တစ်ခါလုပြီး ပြန်ထွက်/ပြောင်းလို့မရပါ)")
-@app_commands.describe(slot="ယူလိုသော နံပါတ် (1 - 60)")
-async def reserve(interaction: discord.Interaction, slot: app_commands.Range[int, 1, 60]):
-    user_id = str(interaction.user.id)
-    slot_key = str(slot)
+    @client.tree.command(name="reserve", description="နေရာလုရန် (1-60၊ တစ်ခါလုပြီး ပြန်ထွက်/ပြောင်းလို့မရပါ)")
+    @app_commands.describe(slot="ယူလိုသော နံပါတ် (1 - 60)")
+    async def reserve(interaction: discord.Interaction, slot: app_commands.Range[int, 1, 60]):
+        user_id = str(interaction.user.id)
+        slot_key = str(slot)
 
-    with DB_LOCK:
-        slots = db["slots"]
-        for existing_slot, owner_id in slots.items():
-            if owner_id == user_id:
+        with DB_LOCK:
+            slots = db["slots"]
+            for existing_slot, owner_id in slots.items():
+                if owner_id == user_id:
+                    await interaction.response.send_message(
+                        f"🔒 {interaction.user.mention} သင်က **Slot #{existing_slot}** ကို လုပြီးသားပါ။ ပြန်ထွက်/ပြောင်းလို့ မရပါ။",
+                        ephemeral=True,
+                    )
+                    return
+
+            if slot_key in slots:
                 await interaction.response.send_message(
-                    f"🔒 {interaction.user.mention} သင်က **Slot #{existing_slot}** ကို လုပြီးသားပါ။ ပြန်ထွက်/ပြောင်းလို့ မရပါ။",
+                    f"⛔ **Slot #{slot}** ကို <@{slots[slot_key]}> ယူထားပြီးသားပါ။",
                     ephemeral=True,
                 )
                 return
 
-        if slot_key in slots:
-            await interaction.response.send_message(
-                f"⛔ **Slot #{slot}** ကို <@{slots[slot_key]}> ယူထားပြီးသားပါ။",
-                ephemeral=True,
-            )
-            return
+            slots[slot_key] = user_id
+            save_data(db)
 
-        slots[slot_key] = user_id
-        save_data(db)
-
-    embed = discord.Embed(
-        title="👑 DOMINION MM • SLOT RESERVED",
-        description=(
-            f"✦ {interaction.user.mention} သည် **Slot #{slot}** ကို ရယူလိုက်ပါပြီ။\n"
-            "🔒 *Locked — ပြန်ထွက်/ပြောင်းလဲခွင့် မရှိပါ။*"
-        ),
-        color=0xC0C0C0,
-    )
-    await interaction.response.send_message(embed=embed)
-
-
-@bot.tree.command(name="slots", description="လက်ရှိ နေရာလုထားသော စာရင်း (1-60) ကြည့်ရန်")
-async def slots_list(interaction: discord.Interaction):
-    with DB_LOCK:
-        slots_copy = dict(db["slots"])
-
-    if not slots_copy:
-        await interaction.response.send_message("📋 လက်ရှိ နေရာလုထားသူ မရှိသေးပါ။", ephemeral=True)
-        return
-
-    sorted_slots = sorted(slots_copy.items(), key=lambda x: int(x[0]))
-    lines = [f"✦ **#{k}** — <@{v}>" for k, v in sorted_slots]
-    embed = discord.Embed(
-        title=f"👑 DOMINION MM • SLOTS ({len(slots_copy)}/60)",
-        description="\n".join(lines)[:4000],
-        color=0xC0C0C0,
-    )
-    await interaction.response.send_message(embed=embed)
-
-
-@bot.tree.command(name="reset_slots", description="Slot စာရင်းအားလုံး ပြန်ရှင်းရန် (Admin)")
-@app_commands.checks.has_permissions(administrator=True)
-async def reset_slots(interaction: discord.Interaction):
-    with DB_LOCK:
-        db["slots"] = {}
-        save_data(db)
-    await interaction.response.send_message("♻️ Slot စာရင်းအားလုံး ပြန်ရှင်းပြီးပါပြီ။", ephemeral=True)
-
-
-# ==========================================
-# 7. EVENT & CALENDAR (WITH IMAGE SUPPORT)
-# ==========================================
-@bot.tree.command(name="event", description="Event အသစ်တင်ရန် (ပုံထည့်လို့ရသည်)")
-@app_commands.describe(
-    title="Event နာမည်",
-    date="ရက်စွဲနှင့် အချိန်",
-    description="အသေးစိတ်",
-    image_file="ပုံဖိုင် တင်ရန် (optional)",
-    image_url="ပုံ Link ထည့်ရန် (optional)",
-)
-async def create_event(
-    interaction: discord.Interaction,
-    title: str,
-    date: str,
-    description: str,
-    image_file: discord.Attachment | None = None,
-    image_url: str | None = None,
-):
-    img = image_file.url if image_file else image_url
-    event_data = {
-        "title": title,
-        "date": date,
-        "description": description,
-        "image": img,
-    }
-
-    with DB_LOCK:
-        db["events"].append(event_data)
-        save_data(db)
-
-    embed = discord.Embed(
-        title=f"🖤 DOMINION MM • {title}",
-        description=f"🗓 **Date:** {date}\n\n{description}",
-        color=0xC0C0C0,
-    )
-    if img:
-        embed.set_image(url=img)
-
-    await interaction.response.send_message(embed=embed)
-
-
-@bot.tree.command(name="calendar", description="Event Calendar ကြည့်ရန်")
-async def calendar(interaction: discord.Interaction):
-    with DB_LOCK:
-        recent_events = list(db["events"][-5:])
-
-    if not recent_events:
-        await interaction.response.send_message("🗓 လက်ရှိ Event မရှိသေးပါ။", ephemeral=True)
-        return
-
-    embeds = []
-    for ev in recent_events:
         embed = discord.Embed(
-            title=f"🗓 {ev['title']}",
-            description=f"**Date:** {ev['date']}\n{ev['description']}",
+            title="👑 DOMINION MM • SLOT RESERVED",
+            description=(
+                f"✦ {interaction.user.mention} သည် **Slot #{slot}** ကို ရယူလိုက်ပါပြီ။\n"
+                "🔒 *Locked — ပြန်ထွက်/ပြောင်းလဲခွင့် မရှိပါ။*"
+            ),
             color=0xC0C0C0,
         )
-        if ev.get("image"):
-            embed.set_image(url=ev["image"])
-        embeds.append(embed)
+        await interaction.response.send_message(embed=embed)
 
-    await interaction.response.send_message(embeds=embeds)
+    @client.tree.command(name="slots", description="လက်ရှိ နေရာလုထားသော စာရင်း (1-60) ကြည့်ရန်")
+    async def slots_list(interaction: discord.Interaction):
+        with DB_LOCK:
+            slots_copy = dict(db["slots"])
 
+        if not slots_copy:
+            await interaction.response.send_message("📋 လက်ရှိ နေရာလုထားသူ မရှိသေးပါ။", ephemeral=True)
+            return
 
-@bot.tree.command(name="clear_events", description="Calendar Event အားလုံး ရှင်းရန် (Admin)")
-@app_commands.checks.has_permissions(administrator=True)
-async def clear_events(interaction: discord.Interaction):
-    with DB_LOCK:
-        db["events"] = []
-        save_data(db)
-    await interaction.response.send_message("🗑️ Calendar Event အားလုံး ရှင်းပြီးပါပြီ။", ephemeral=True)
+        sorted_slots = sorted(slots_copy.items(), key=lambda x: int(x[0]))
+        lines = [f"✦ **#{k}** — <@{v}>" for k, v in sorted_slots]
+        embed = discord.Embed(
+            title=f"👑 DOMINION MM • SLOTS ({len(slots_copy)}/60)",
+            description="\n".join(lines)[:4000],
+            color=0xC0C0C0,
+        )
+        await interaction.response.send_message(embed=embed)
 
+    @client.tree.command(name="reset_slots", description="Slot စာရင်းအားလုံး ပြန်ရှင်းရန် (Admin)")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def reset_slots(interaction: discord.Interaction):
+        with DB_LOCK:
+            db["slots"] = {}
+            save_data(db)
+        await interaction.response.send_message("♻️ Slot စာရင်းအားလုံး ပြန်ရှင်းပြီးပါပြီ။", ephemeral=True)
 
-# ==========================================
-# 8. ADMIN & UTILITY COMMANDS
-# ==========================================
-@bot.tree.command(name="ticket", description="Ticket Panel ပို့ရန် (Admin)")
-@app_commands.checks.has_permissions(administrator=True)
-async def ticket_panel(interaction: discord.Interaction):
-    embed = discord.Embed(
-        title="🖤 DOMINION MM • SUPPORT",
-        description="Admin နဲ့ သီးသန့် ဆက်သွယ်လိုပါက **Open Ticket** ခလုတ်ကို နှိပ်ပါ။",
-        color=0xC0C0C0,
+    @client.tree.command(name="event", description="Event အသစ်တင်ရန် (ပုံထည့်လို့ရသည်)")
+    @app_commands.describe(
+        title="Event နာမည်",
+        date="ရက်စွဲနှင့် အချိန်",
+        description="အသေးစိတ်",
+        image_file="ပုံဖိုင် တင်ရန် (optional)",
+        image_url="ပုံ Link ထည့်ရန် (optional)",
     )
-    if interaction.channel:
-        await interaction.channel.send(embed=embed, view=OpenTicketView())
-    await interaction.response.send_message("✅ Ticket Panel တင်ပြီးပါပြီ။", ephemeral=True)
+    async def create_event(
+        interaction: discord.Interaction,
+        title: str,
+        date: str,
+        description: str,
+        image_file: discord.Attachment | None = None,
+        image_url: str | None = None,
+    ):
+        img = image_file.url if image_file else image_url
+        event_data = {
+            "title": title,
+            "date": date,
+            "description": description,
+            "image": img,
+        }
 
+        with DB_LOCK:
+            db["events"].append(event_data)
+            save_data(db)
 
-@bot.tree.command(name="embed", description="Card ပုံစံ စာပို့ရန် (Staff)")
-@app_commands.checks.has_permissions(manage_messages=True)
-async def custom_embed(
-    interaction: discord.Interaction,
-    title: str,
-    description: str,
-    image_file: discord.Attachment | None = None,
-    image_url: str | None = None,
-):
-    embed = discord.Embed(title=f"✦ {title}", description=description, color=0xC0C0C0)
-    img = image_file.url if image_file else image_url
-    if img:
-        embed.set_image(url=img)
-    if interaction.channel:
-        await interaction.channel.send(embed=embed)
-    await interaction.response.send_message("✅ Embed ပို့ပြီးပါပြီ။", ephemeral=True)
+        embed = discord.Embed(
+            title=f"🖤 DOMINION MM • {title}",
+            description=f"🗓 **Date:** {date}\n\n{description}",
+            color=0xC0C0C0,
+        )
+        if img:
+            embed.set_image(url=img)
 
+        await interaction.response.send_message(embed=embed)
 
-@bot.tree.command(name="announce", description="ကြေညာချက်ပို့ရန် (Admin)")
-@app_commands.checks.has_permissions(administrator=True)
-@app_commands.choices(
-    ping=[
-        app_commands.Choice(name="No Ping", value="none"),
-        app_commands.Choice(name="@everyone", value="everyone"),
-        app_commands.Choice(name="@here", value="here"),
-    ]
-)
-async def announce(
-    interaction: discord.Interaction,
-    title: str,
-    message: str,
-    ping: app_commands.Choice[str],
-    image_file: discord.Attachment | None = None,
-):
-    ping_text = ""
-    if ping.value == "everyone":
-        ping_text = "@everyone"
-    elif ping.value == "here":
-        ping_text = "@here"
+    @client.tree.command(name="calendar", description="Event Calendar ကြည့်ရန်")
+    async def calendar(interaction: discord.Interaction):
+        with DB_LOCK:
+            recent_events = list(db["events"][-5:])
 
-    embed = discord.Embed(title=f"📣 DOMINION MM • {title}", description=message, color=0xC0C0C0)
-    if image_file:
-        embed.set_image(url=image_file.url)
+        if not recent_events:
+            await interaction.response.send_message("🗓 လက်ရှိ Event မရှိသေးပါ။", ephemeral=True)
+            return
 
-    if interaction.channel:
-        await interaction.channel.send(content=ping_text or None, embed=embed)
-    await interaction.response.send_message("✅ Announcement ပို့ပြီးပါပြီ။", ephemeral=True)
+        embeds = []
+        for ev in recent_events:
+            embed = discord.Embed(
+                title=f"🗓 {ev['title']}",
+                description=f"**Date:** {ev['date']}\n{ev['description']}",
+                color=0xC0C0C0,
+            )
+            if ev.get("image"):
+                embed.set_image(url=ev["image"])
+            embeds.append(embed)
 
+        await interaction.response.send_message(embeds=embeds)
 
-@bot.tree.command(name="say", description="Bot နာမည်နဲ့ စာပို့ရန် (Staff)")
-@app_commands.checks.has_permissions(manage_messages=True)
-async def say(interaction: discord.Interaction, message: str):
-    if interaction.channel:
-        await interaction.channel.send(message)
-    await interaction.response.send_message("✅ ပို့ပြီးပါပြီ။", ephemeral=True)
+    @client.tree.command(name="clear_events", description="Calendar Event အားလုံး ရှင်းရန် (Admin)")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def clear_events(interaction: discord.Interaction):
+        with DB_LOCK:
+            db["events"] = []
+            save_data(db)
+        await interaction.response.send_message("🗑️ Calendar Event အားလုံး ရှင်းပြီးပါပြီ။", ephemeral=True)
 
+    @client.tree.command(name="ticket", description="Ticket Panel ပို့ရန် (Admin)")
+    @app_commands.checks.has_permissions(administrator=True)
+    async def ticket_panel(interaction: discord.Interaction):
+        embed = discord.Embed(
+            title="🖤 DOMINION MM • SUPPORT",
+            description="Admin နဲ့ သီးသန့် ဆက်သွယ်လိုပါက **Open Ticket** ခလုတ်ကို နှိပ်ပါ။",
+            color=0xC0C0C0,
+        )
+        if interaction.channel:
+            await interaction.channel.send(embed=embed, view=OpenTicketView())
+        await interaction.response.send_message("✅ Ticket Panel တင်ပြီးပါပြီ။", ephemeral=True)
 
-@bot.tree.command(name="clear", description="စာဟောင်းများ ဖျက်ရန် (Staff)")
-@app_commands.checks.has_permissions(manage_messages=True)
-async def clear(interaction: discord.Interaction, amount: app_commands.Range[int, 1, 100]):
-    await interaction.response.defer(ephemeral=True)
-    deleted = await interaction.channel.purge(limit=amount) if interaction.channel else []
-    await interaction.followup.send(f"🧹 စာ **{len(deleted)}** စောင် ဖျက်ပြီးပါပြီ။", ephemeral=True)
+    @client.tree.command(name="embed", description="Card ပုံစံ စာပို့ရန် (Staff)")
+    @app_commands.checks.has_permissions(manage_messages=True)
+    async def custom_embed(
+        interaction: discord.Interaction,
+        title: str,
+        description: str,
+        image_file: discord.Attachment | None = None,
+        image_url: str | None = None,
+    ):
+        embed = discord.Embed(title=f"✦ {title}", description=description, color=0xC0C0C0)
+        img = image_file.url if image_file else image_url
+        if img:
+            embed.set_image(url=img)
+        if interaction.channel:
+            await interaction.channel.send(embed=embed)
+        await interaction.response.send_message("✅ Embed ပို့ပြီးပါပြီ။", ephemeral=True)
 
+    @client.tree.command(name="announce", description="ကြေညာချက်ပို့ရန် (Admin)")
+    @app_commands.checks.has_permissions(administrator=True)
+    @app_commands.choices(
+        ping=[
+            app_commands.Choice(name="No Ping", value="none"),
+            app_commands.Choice(name="@everyone", value="everyone"),
+            app_commands.Choice(name="@here", value="here"),
+        ]
+    )
+    async def announce(
+        interaction: discord.Interaction,
+        title: str,
+        message: str,
+        ping: app_commands.Choice[str],
+        image_file: discord.Attachment | None = None,
+    ):
+        ping_text = ""
+        if ping.value == "everyone":
+            ping_text = "@everyone"
+        elif ping.value == "here":
+            ping_text = "@here"
 
-@bot.tree.error
-async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
-    if isinstance(error, app_commands.MissingPermissions):
-        msg = "⛔ Admin/Staff permission လိုအပ်ပါတယ်။"
-    else:
-        msg = f"⚠️ Error: {error}"
-    if interaction.response.is_done():
-        await interaction.followup.send(msg, ephemeral=True)
-    else:
-        await interaction.response.send_message(msg, ephemeral=True)
+        embed = discord.Embed(title=f"📣 DOMINION MM • {title}", description=message, color=0xC0C0C0)
+        if image_file:
+            embed.set_image(url=image_file.url)
+
+        if interaction.channel:
+            await interaction.channel.send(content=ping_text or None, embed=embed)
+        await interaction.response.send_message("✅ Announcement ပို့ပြီးပါပြီ။", ephemeral=True)
+
+    @client.tree.command(name="say", description="Bot နာမည်နဲ့ စာပို့ရန် (Staff)")
+    @app_commands.checks.has_permissions(manage_messages=True)
+    async def say(interaction: discord.Interaction, message: str):
+        if interaction.channel:
+            await interaction.channel.send(message)
+        await interaction.response.send_message("✅ ပို့ပြီးပါပြီ။", ephemeral=True)
+
+    @client.tree.command(name="clear", description="စာဟောင်းများ ဖျက်ရန် (Staff)")
+    @app_commands.checks.has_permissions(manage_messages=True)
+    async def clear(interaction: discord.Interaction, amount: app_commands.Range[int, 1, 100]):
+        await interaction.response.defer(ephemeral=True)
+        deleted = await interaction.channel.purge(limit=amount) if interaction.channel else []
+        await interaction.followup.send(f"🧹 စာ **{len(deleted)}** စောင် ဖျက်ပြီးပါပြီ။", ephemeral=True)
+
+    @client.tree.error
+    async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError):
+        if isinstance(error, app_commands.MissingPermissions):
+            msg = "⛔ Admin/Staff permission လိုအပ်ပါတယ်။"
+        else:
+            msg = f"⚠️ Error: {error}"
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+
+    return client
 
 
 # ==========================================
-# 9. RUN BOT (SAFE BACKOFF) + FLASK PORT
+# 5. RUN BOT (SAFE BACKOFF + FRESH CLIENT)
 # ==========================================
 def run_discord_bot(token: str):
-    backoff = 15
+    backoff = 30
     restarts = 0
     while True:
         loop = asyncio.new_event_loop()
@@ -488,8 +465,9 @@ def run_discord_bot(token: str):
         try:
             print("[BOT] Starting Discord client...", flush=True)
             set_bot_status(bot_ready=False, last_error=None)
-            bot.run(token, log_handler=None)
-            backoff = 15
+            client = create_bot()
+            client.run(token, log_handler=None)
+            backoff = 30
         except discord.PrivilegedIntentsRequired as exc:
             msg = f"PrivilegedIntentsRequired: Enable Message Content & Server Members intents. ({exc})"
             print(f"[BOT] {msg}", flush=True)
